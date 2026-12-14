@@ -25,6 +25,29 @@
         button { user-select: none; -webkit-user-select: none; }
         html { font-size: clamp(14px, min(calc(5px + 0.78vw), calc(3px + 1.65vh)), 34px); -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 
+        .lab-head { display:flex; align-items:center; justify-content:space-between; gap:.6rem; position:relative; z-index:65; }
+        .draw-controls { display:flex; align-items:center; gap:.3rem; min-width:0; }
+        .draw-row { display:flex; align-items:center; gap:.25rem; min-width:0; padding:.25rem; white-space:nowrap; }
+        .draw-row > * { flex:none; }
+        .draw-settings { display:flex; align-items:center; gap:.25rem; margin:0; padding:0 .2rem; border:0; min-width:0; color:white; }
+        .draw-range { width:clamp(48px, 6vw, 88px); }
+        @media (max-width: 980px) {
+            .draw-label, .lab-home-label { display:none; }
+            .lab-head-title { font-size:13px !important; }
+            .draw-row { overflow-x:auto; scrollbar-width:thin; }
+            .draw-row { gap:2px; }
+            .draw-row button { min-width:26px; padding-inline:3px; }
+            .draw-row select { width:52px; }
+            .draw-settings { gap:2px; }
+            .draw-settings output { width:30px; }
+            .draw-range { width:42px; }
+        }
+        @media (max-width: 735px) {
+            .lab-head { flex-wrap:wrap; gap:.3rem; }
+            .draw-controls { width:100%; }
+            .draw-row { overflow-x:auto; flex:1; scrollbar-width:thin; }
+        }
+
         /* Fondo neón principal TuProfe20 Lab */
         .app-bg {
             background:
@@ -412,7 +435,7 @@
         // 5. PIZARRA DIGITAL (EN CABECERA, SIN OCUPAR ESPACIO EXTRA)
         //    - Lápiz permanente + Resaltador temporal 2s (canvas separado)
         //    - Modo explícito Libre vs Recta (H/V/D) + Shift automático
-        //    - Grosor +/- y slider para ambos en popover flotante
+        //    - Grosor y colores en línea; pluma Bézier por nodos
         // =========================================================================
         const PEN_COLORS = [
             { name: 'Rojo', hex: '#ef4444' }, { name: 'Azul', hex: '#2563eb' }, { name: 'Verde', hex: '#16a34a' },
@@ -429,7 +452,7 @@
             const [penWidth, setPenWidth] = useState(5);
             const [highlightWidth, setHighlightWidth] = useState(26);
             const [straightMode, setStraightMode] = useState(false);
-            const [showOpts, setShowOpts] = useState(false);
+            const penPath = useRef([]), penDrag = useRef(null), penSnapshot = useRef(null);
             const pts = useRef([]); const snap = useRef(null); const pid = useRef(null); const hist = useRef([]);
             const shiftLine = useRef(false);
             const drawing = tool !== 'use';
@@ -448,6 +471,7 @@
                     cv.width = w; cv.height = h;
                     if (copy) cv.getContext('2d').drawImage(copy, 0, 0, copy.width, copy.height, 0, 0, w, h);
                     hist.current = [];
+                    penPath.current = []; penDrag.current = null; penSnapshot.current = null;
                 }
                 const hl = highlightRef.current;
                 if (hl && (hl.width !== w || hl.height !== h)) {
@@ -534,10 +558,64 @@
 
             const pos = (e) => { const r = canvasRef.current.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 
+            // La pluma crea nodos con clic/toque y tiradores Bézier al arrastrar.
+            const previewPath = (close = false, guides = true) => {
+                const cv = canvasRef.current, original = penSnapshot.current;
+                if (!cv || !original) return;
+                const ctx = cv.getContext('2d'), nodes = penPath.current;
+                ctx.putImageData(original, 0, 0);
+                if (!nodes.length) return;
+                ctx.save();
+                ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+                ctx.lineWidth = penWidth; ctx.strokeStyle = color;
+                ctx.beginPath(); ctx.moveTo(nodes[0].x, nodes[0].y);
+                const end = nodes.length + (close ? 1 : 0);
+                for (let i = 1; i < end; i++) {
+                    const a = nodes[i - 1], b = nodes[i % nodes.length];
+                    ctx.bezierCurveTo(a.x + a.hx, a.y + a.hy, b.x - b.hx, b.y - b.hy, b.x, b.y);
+                }
+                if (close) ctx.closePath();
+                ctx.stroke();
+                if (guides) nodes.forEach((n, i) => {
+                    ctx.lineWidth = 1.5; ctx.strokeStyle = '#4338ca'; ctx.fillStyle = i === 0 ? '#facc15' : '#ffffff';
+                    if (n.hx || n.hy) {
+                        ctx.beginPath(); ctx.moveTo(n.x - n.hx, n.y - n.hy); ctx.lineTo(n.x + n.hx, n.y + n.hy); ctx.stroke();
+                    }
+                    ctx.fillRect(n.x - 4, n.y - 4, 8, 8); ctx.strokeRect(n.x - 4, n.y - 4, 8, 8);
+                });
+                ctx.restore();
+            };
+
+            const finishPath = (close = false, cancel = false) => {
+                const cv = canvasRef.current, original = penSnapshot.current;
+                if (!cv || !original) return;
+                if (!cancel && penPath.current.length >= 2) {
+                    previewPath(close, false);
+                    hist.current.push(original);
+                    if (hist.current.length > 25) hist.current.shift();
+                } else cv.getContext('2d').putImageData(original, 0, 0);
+                penPath.current = []; penSnapshot.current = null;
+                const id = penDrag.current;
+                penDrag.current = null;
+                if (id !== null && cv.hasPointerCapture(id)) cv.releasePointerCapture(id);
+            };
+
             const down = (e) => {
                 if (!drawing || pid.current !== null || (e.pointerType === 'mouse' && e.button !== 0)) return;
                 if (!ensureSize()) return;
                 const cv = canvasRef.current, ctx = cv.getContext('2d');
+                if (tool === 'path') {
+                    if (penDrag.current !== null) return;
+                    const p = pos(e), nodes = penPath.current;
+                    if (nodes.length >= 3 && Math.hypot(p.x - nodes[0].x, p.y - nodes[0].y) <= 13) { finishPath(true); return; }
+                    if (e.detail > 1 && nodes.length >= 2) { finishPath(); return; }
+                    if (!nodes.length) penSnapshot.current = ctx.getImageData(0, 0, cv.width, cv.height);
+                    nodes.push({ ...p, hx: 0, hy: 0 });
+                    penDrag.current = e.pointerId;
+                    cv.setPointerCapture(e.pointerId);
+                    previewPath();
+                    return;
+                }
                 const img = tool === 'hl' ? null : ctx.getImageData(0, 0, cv.width, cv.height);
                 if (img) { hist.current.push(img); if (hist.current.length > 25) hist.current.shift(); }
                 snap.current = img; pts.current = [pos(e)]; pid.current = e.pointerId;
@@ -556,6 +634,13 @@
             };
 
             const move = (e) => {
+                if (tool === 'path') {
+                    if (penDrag.current !== e.pointerId || !penPath.current.length) return;
+                    const n = penPath.current[penPath.current.length - 1], p = pos(e);
+                    n.hx = p.x - n.x; n.hy = p.y - n.y;
+                    previewPath();
+                    return;
+                }
                 if (pid.current !== e.pointerId) return;
                 const evs = e.nativeEvent?.getCoalescedEvents?.() || [];
                 (evs.length ? evs : [e]).forEach(s => pts.current.push(pos(s)));
@@ -568,8 +653,15 @@
             };
 
             const up = (e) => {
-                if (pid.current === null) return;
-                const cv = canvasRef.current; if (cv && cv.hasPointerCapture(pid.current)) cv.releasePointerCapture(pid.current);
+                if (tool === 'path') {
+                    if (penDrag.current !== e.pointerId) return;
+                    penDrag.current = null;
+                    const cv = canvasRef.current;
+                    if (cv?.hasPointerCapture(e.pointerId)) cv.releasePointerCapture(e.pointerId);
+                    return;
+                }
+                if (pid.current !== e.pointerId) return;
+                const cv = canvasRef.current;
                 if (tool === 'pen') { shiftLine.current = straightMode || e.shiftKey; render(); }
                 if (tool === 'hl') {
                     const cur = highlightStrokes.current[highlightStrokes.current.length - 1];
@@ -583,6 +675,7 @@
                 }
                 pid.current = null;
                 shiftLine.current = false;
+                if (cv?.hasPointerCapture(e.pointerId)) cv.releasePointerCapture(e.pointerId);
             };
 
             useEffect(() => {
@@ -602,6 +695,7 @@
             }, [tool, straightMode, render]);
 
             const clear = () => {
+                finishPath(false, true);
                 sfx('swoosh');
                 if (!ensureSize()) return;
                 const cv = canvasRef.current, ctx = cv.getContext('2d');
@@ -611,79 +705,65 @@
                 if (highlightRef.current) highlightRef.current.getContext('2d').clearRect(0, 0, highlightRef.current.width, highlightRef.current.height);
             };
             const undo = () => {
+                if (penPath.current.length) {
+                    penPath.current.pop();
+                    if (penPath.current.length) previewPath(); else finishPath(false, true);
+                    return;
+                }
                 const cv = canvasRef.current; if (!cv || !hist.current.length) return;
                 sfx('pop-reverse'); cv.getContext('2d').putImageData(hist.current.pop(), 0, 0);
             };
             useEffect(() => {
                 const k = (e) => {
-                    if (e.key === 'Escape') { setTool('use'); setShowOpts(false); }
-                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') undo();
+                    if (e.key === 'Escape') { finishPath(false, true); setTool('use'); }
+                    if (/^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(e.target?.tagName || '') && e.key === 'Enter') return;
+                    if (e.key === 'Enter' && tool === 'path') { e.preventDefault(); finishPath(); }
+                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
                 };
                 window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k);
-            }, []);
+            });
+            useEffect(() => {
+                if (tool === 'path' && penPath.current.length) previewPath();
+            }, [tool, color, penWidth]);
 
             const pick = (t) => {
                 sfx('pop');
-                setTool(cur => {
-                    const next = (cur === t && t !== 'use') ? 'use' : t;
-                    setShowOpts(next === 'pen' || next === 'hl');
-                    return next;
-                });
+                if (tool === 'path') finishPath();
+                setTool(tool === t && t !== 'use' ? 'use' : t);
             };
 
-            const adjWidth = (delta) => {
-                sfx('pop');
-                if (tool === 'pen') setPenWidth(w => Math.max(2, Math.min(24, w + delta)));
-                else if (tool === 'hl') setHighlightWidth(w => Math.max(10, Math.min(60, w + delta)));
-            };
-
-            const tb = (on, extra = '') => `h-9 px-2 rounded-lg font-black text-xs border-2 transition-all flex items-center gap-1 whitespace-nowrap ${on ? extra : 'bg-white/95 text-slate-800 border-white/60 hover:bg-white'}`;
-            const curW = tool === 'pen' ? penWidth : highlightWidth;
+            const tb = (on, extra = '') => `h-9 min-w-[2.1rem] px-1.5 rounded-lg font-black text-xs border-2 transition-all flex items-center justify-center gap-1 whitespace-nowrap ${on ? extra : 'bg-white/95 text-slate-800 border-white/60 hover:bg-white'}`;
+            const isHighlight = tool === 'hl';
+            const curW = isHighlight ? highlightWidth : penWidth;
+            const changeWidth = w => isHighlight ? setHighlightWidth(Math.max(10, Math.min(60, w))) : setPenWidth(Math.max(2, Math.min(24, w)));
 
             const toolbar = (
-                <div className="relative flex items-center gap-1 bg-white/15 backdrop-blur-md p-1 rounded-xl border border-white/30" role="toolbar" aria-label="Pizarra digital">
-                    <button onClick={() => pick('use')} aria-pressed={tool === 'use'} title="Usar 3D (Esc)" className={tb(tool === 'use', 'bg-cyan-400 text-[#0a0322] border-white')}>👆<span className="hidden md:inline">Usar</span></button>
-                    <button onClick={() => pick('pen')} aria-pressed={tool === 'pen'} title="Lápiz (Shift = recta H/V/D)" className={tb(tool === 'pen', 'bg-indigo-500 text-white border-white')}>✏️<span className="hidden md:inline">Lápiz</span></button>
-                    <button onClick={() => pick('hl')} aria-pressed={tool === 'hl'} title="Resaltador temporal 2s (Shift = recta H/V/D)" className={tb(tool === 'hl', 'bg-yellow-300 text-slate-900 border-white')}>🖍️<span className="hidden md:inline">Resalt.</span></button>
-                    {(tool === 'pen' || tool === 'hl') && (
-                        <button onClick={() => { sfx('pop'); setStraightMode(s => !s); }} title="Alternar trazo Libre o Recta H/V/D (también con Shift)" className={tb(straightMode, 'bg-[#ff2e93] text-white border-white')}>
-                            {straightMode ? '📏 Recta' : '〰️ Libre'}
-                        </button>
+                <div className="draw-row bg-white/15 backdrop-blur-md rounded-xl border border-white/30" role="toolbar" aria-label="Pizarra digital">
+                    <button onClick={() => pick('use')} aria-label="Usar 3D" aria-pressed={tool === 'use'} title="Usar 3D (Esc)" className={tb(tool === 'use', 'bg-cyan-400 text-[#0a0322] border-white')}>👆<span className="draw-label">Usar</span></button>
+                    <button onClick={() => pick('pen')} aria-label="Lápiz" aria-pressed={tool === 'pen'} title="Lápiz (Shift = recta H/V/D)" className={tb(tool === 'pen', 'bg-indigo-500 text-white border-white')}>✏️<span className="draw-label">Lápiz</span></button>
+                    <button onClick={() => pick('path')} aria-label="Pluma" aria-pressed={tool === 'path'} title="Pluma: clic para crear nodos, arrastra para curvar y vuelve al inicio para cerrar" className={tb(tool === 'path', 'bg-violet-600 text-white border-white')}>✒️<span className="draw-label">Pluma</span></button>
+                    <button onClick={() => pick('hl')} aria-label="Resaltador" aria-pressed={isHighlight} title="Resaltador temporal 2s (Shift = recta H/V/D)" className={tb(isHighlight, 'bg-yellow-300 text-slate-900 border-white')}>🖍️<span className="draw-label">Resalt.</span></button>
+                    {tool === 'path' ? (
+                        <button onClick={() => finishPath()} aria-label="Terminar trazo de pluma" title="Terminar trazo abierto de pluma (Enter)" className={tb(false)}>✓</button>
+                    ) : (
+                        <button onClick={() => { sfx('pop'); setStraightMode(s => !s); }} aria-pressed={straightMode} title="Alternar trazo libre o recto H/V/D (Lápiz y Resaltador)" className={tb(straightMode, 'bg-[#ff2e93] text-white border-white')}>{straightMode ? '📏' : '〰️'}<span className="draw-label">{straightMode ? 'Recta' : 'Libre'}</span></button>
                     )}
-                    <button onClick={() => pick('eraser')} aria-pressed={tool === 'eraser'} title="Borrador" className={tb(tool === 'eraser', 'bg-pink-500 text-white border-white')}>🧽</button>
-                    <button onClick={undo} title="Deshacer (Ctrl+Z)" className={tb(false)}>↩️</button>
-                    <button onClick={clear} title="Limpiar pizarra" className={tb(false) + ' !text-rose-600'}>🗑️</button>
-                    {(tool === 'pen' || tool === 'hl') && (
-                        <button onClick={() => setShowOpts(o => !o)} title="Grosor y colores" className={tb(showOpts, 'bg-[#c6ff00] text-[#0a0322] border-white')}>
-                            🎨 {curW}px
-                        </button>
-                    )}
-
-                    {/* Popover flotante compacto: no empuja ni reduce el área de desarrollo */}
-                    {showOpts && (tool === 'pen' || tool === 'hl') && (
-                        <div className="absolute right-0 top-[calc(100%+6px)] z-[120] bg-white text-slate-800 rounded-2xl shadow-2xl border-[3px] border-[#7c3aed] p-2.5 flex flex-col gap-2 min-w-[260px] animate-fadeUp">
-                            <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-black text-[#7c3aed] uppercase">{tool === 'pen' ? '✏️ Grosor Lápiz' : '🖍️ Grosor Resaltador (2s)'}</span>
-                                <button onClick={() => setShowOpts(false)} className="text-xs font-black px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200">✕</button>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                                <button onClick={() => adjWidth(tool === 'pen' ? -2 : -4)} className="w-8 h-8 rounded-lg bg-indigo-100 text-indigo-800 font-black text-lg flex items-center justify-center border border-indigo-300">−</button>
-                                <input type="range" min={tool === 'pen' ? 2 : 10} max={tool === 'pen' ? 24 : 60} step="1"
-                                    value={curW}
-                                    onChange={e => tool === 'pen' ? setPenWidth(Number(e.target.value)) : setHighlightWidth(Number(e.target.value))}
-                                    className="flex-1 accent-indigo-600" />
-                                <button onClick={() => adjWidth(tool === 'pen' ? 2 : 4)} className="w-8 h-8 rounded-lg bg-indigo-100 text-indigo-800 font-black text-lg flex items-center justify-center border border-indigo-300">+</button>
-                                <span className="text-xs font-black tabular-nums w-10 text-right">{curW}px</span>
-                            </div>
-                            <div className="flex items-center justify-between gap-1">
-                                {PEN_COLORS.map(c => (
-                                    <button key={c.hex} onClick={() => { sfx('pop'); setColor(c.hex); }} title={c.name}
-                                        className={`w-8 h-8 rounded-full border-2 transition-transform ${color === c.hex ? 'border-white outline outline-2 outline-slate-900 scale-110' : 'border-black/15'}`} style={{ background: c.hex }} />
-                                ))}
-                            </div>
-                            <div className="text-[11px] font-bold text-slate-500">💡 Mantén <strong>Shift</strong> o activa <strong>Recta</strong> para líneas H / V / D.</div>
-                        </div>
-                    )}
+                    <button onClick={() => pick('eraser')} aria-label="Borrador" aria-pressed={tool === 'eraser'} title="Borrador" className={tb(tool === 'eraser', 'bg-pink-500 text-white border-white')}>🧽</button>
+                    <button onClick={undo} aria-label="Deshacer" title="Deshacer (Ctrl+Z)" className={tb(false)}>↩️</button>
+                    <button onClick={clear} aria-label="Limpiar pizarra" title="Limpiar pizarra" className={tb(false) + ' !text-rose-600'}>🗑️</button>
+                    <fieldset className="draw-settings" aria-label={isHighlight ? 'Grosor del resaltador' : 'Grosor del trazo'}>
+                        <button onClick={() => changeWidth(curW - (isHighlight ? 4 : 2))} aria-label="Reducir grosor" title="Reducir grosor" className={tb(false)}>−</button>
+                        <input type="range" min={isHighlight ? 10 : 2} max={isHighlight ? 60 : 24} step="1" value={curW}
+                            onChange={e => changeWidth(Number(e.target.value))} className="draw-range accent-lime-300"
+                            aria-label={isHighlight ? 'Grosor del resaltador' : 'Grosor del trazo'} title={`Grosor: ${curW} px`} />
+                        <output className="text-xs font-black tabular-nums w-9 text-center">{curW}px</output>
+                        <button onClick={() => changeWidth(curW + (isHighlight ? 4 : 2))} aria-label="Aumentar grosor" title="Aumentar grosor" className={tb(false)}>+</button>
+                    </fieldset>
+                    <select aria-label="Color de trazo" title="Color de trazo" value={color} onChange={e => setColor(e.target.value)}
+                        className="h-9 px-1 rounded-lg text-xs font-black bg-white text-slate-900 border-2"
+                        style={{ borderColor: color }}>
+                        {PEN_COLORS.map(c => <option key={c.hex} value={c.hex}>{c.name}</option>)}
+                    </select>
                 </div>
             );
 
@@ -692,7 +772,8 @@
                     <canvas ref={highlightRef} aria-hidden="true" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 59, pointerEvents: 'none' }} />
                     <canvas ref={canvasRef} aria-hidden="true"
                         style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 60, pointerEvents: drawing ? 'auto' : 'none', touchAction: drawing ? 'none' : 'auto', cursor: drawing ? (tool === 'eraser' ? 'cell' : 'crosshair') : 'default' }}
-                        onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up} />
+                        onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}
+                        onDoubleClick={() => { if (tool === 'path') finishPath(); }} />
                 </>
             );
             return { toolbar, canvas, tool, drawing };
@@ -1055,6 +1136,8 @@
                 scene.add(root);
 
                 const s = ex.solid;
+                const squareNet = s.type === 'prism' && s.showNetDiag && s.h === s.sides * s.a;
+                let netSide = 0, netDepth = 0;
                 const auxGroup = new THREE.Group();
                 root.add(auxGroup);
 
@@ -1178,9 +1261,11 @@
                 // -----------------------------------------------------------------
                 else if (s.type === 'prism') {
                     const N = s.sides;
-                    const R_rad = 1.45;
-                    const sideLen = 2 * R_rad * Math.sin(Math.PI / N);
-                    const H = Math.min(3.6, Math.max(1.8, (s.h / s.a) * sideLen));
+                    // Escala uniforme: no acortar solo la altura en un desarrollo cuadrado.
+                    const unitSide = 2 * Math.sin(Math.PI / N);
+                    const R_rad = squareNet ? 3.6 / (N * unitSide) : 1.45;
+                    const sideLen = R_rad * unitSide;
+                    const H = squareNet ? N * sideLen : Math.min(3.6, Math.max(1.8, (s.h / s.a) * sideLen));
                     const extAng = (2 * Math.PI) / N;
 
                     // Base inferior
@@ -1201,6 +1286,8 @@
 
                     // Cadena de caras laterales articuladas
                     const apothem = R_rad * Math.cos(Math.PI / N);
+                    netSide = N * sideLen;
+                    netDepth = apothem;
                     const chainRoot = new THREE.Group();
                     chainRoot.position.set(-sideLen / 2, -H / 2, apothem);
                     root.add(chainRoot);
@@ -1250,12 +1337,23 @@
                     labelAnchors = [];
                     if (s.labels?.a) labelAnchors.push({ txt: s.labels.a, pos: new THREE.Vector3(0, -H / 2 - 0.3, apothem + 0.25) });
                     if (s.labels?.h) labelAnchors.push({ txt: s.labels.h, pos: new THREE.Vector3(sideLen / 2 + 0.45, 0, apothem) });
+                    if (squareNet) {
+                        labelAnchors.forEach(a => { a.visible = u => u < 0.97; });
+                        labelAnchors.push(
+                            { txt: `h = ${s.h}${ex.id === 7 ? '' : ' cm'}`, pos: new THREE.Vector3(netSide / 2 + 0.13, 0, apothem), visible: u => u >= 0.99 },
+                            { txt: `${N}a = ${s.h}${ex.id === 7 ? '' : ' cm'}`, pos: new THREE.Vector3(0, -H / 2 - 0.22, apothem), visible: u => u >= 0.99 }
+                        );
+                    }
 
                     updateGeometry = (u, fl) => {
                         for (let i = 1; i < N; i++) hinges[i].rotation.y = (1 - u) * extAng;
                         topHinge.rotation.x = -u * (Math.PI / 2);
                         chainRoot.position.x = -sideLen / 2 - u * ((N - 1) * sideLen / 2);
-                        if (netDiag) netDiag.visible = u > 0.82;
+                        if (squareNet) {
+                            baseMesh.visible = u < 0.97;
+                            topMesh.visible = u < 0.97;
+                        }
+                        if (netDiag) netDiag.visible = u >= 0.998;
                         liquidMesh.visible = fl > 0.01 && u < 0.08;
                         const curH = Math.max(0.01, liquidMaxH * fl);
                         liquidMesh.scale.set(1, curH, 1);
@@ -1460,9 +1558,12 @@
                 const animate = () => {
                     rafId = requestAnimationFrame(animate);
                     const st = stateRef.current;
-                    root.rotation.x = st.rotX;
-                    root.rotation.y = st.rotY;
-                    camera.position.z = 9.5 / st.zoom;
+                    const align = squareNet ? THREE.MathUtils.smoothstep(st.unfold, 0.65, 1) : 0;
+                    root.rotation.x = st.rotX * (1 - align);
+                    root.rotation.y = st.rotY * (1 - align);
+                    camera.position.y = 0.8 * (1 - align);
+                    const fitZ = squareNet ? netDepth + netSide / (2 * Math.tan(Math.PI / 9) * Math.min(1, camera.aspect) * 0.69 * Math.min(1.2, st.zoom)) : 9.5;
+                    camera.position.z = THREE.MathUtils.lerp(9.5 / st.zoom, fitZ, align);
                     auxGroup.visible = st.showAux;
                     updateGeometry(st.unfold, st.fillLevel, st.revAngle);
                     renderer.render(scene, camera);
@@ -1470,7 +1571,7 @@
                     // Proyectar etiquetas cada 3 frames para eficiencia
                     frameCount++;
                     if (frameCount % 3 === 0 && el.clientWidth > 0) {
-                        const nextL = labelAnchors.map(a => {
+                        const nextL = labelAnchors.filter(a => !a.visible || a.visible(st.unfold)).map(a => {
                             projVec.copy(a.pos).applyMatrix4(root.matrixWorld).project(camera);
                             return {
                                 txt: a.txt,
@@ -1543,7 +1644,7 @@
 
                         {/* Indicador superior izquierdo */}
                         <div className="absolute top-2 left-2 z-20 flex items-center gap-1.5 bg-white/90 backdrop-blur px-2.5 py-1 rounded-xl border border-slate-300 text-[11px] font-black text-slate-700 pointer-events-none">
-                            <span>✋ Arrastra para rotar 360°</span>
+                            <span>{ex.solid.showNetDiag && unfold >= 0.99 ? '▦ Desarrollo lateral · vista frontal' : '✋ Arrastra para rotar 360°'}</span>
                         </div>
 
                         {/* Controles de cámara (Zoom y Reset) */}
@@ -1704,18 +1805,18 @@
                 <div className="lab-shell relative z-10 flex flex-col gap-1.5 safe-x safe-t safe-b">
                     {confetti}
                     {/* CABECERA COMPACTA CON PIZARRA INTEGRADA (FUERA DE .stage / .split) */}
-                    <header className="flex flex-wrap items-center justify-between gap-2">
+                    <header className="lab-head">
                         <div className="flex items-center gap-2 min-w-0">
-                            <button onClick={() => { sfx('swoosh'); goHome(); }} className="h-10 px-2.5 rounded-xl bg-white/10 border-2 border-white/30 text-white flex items-center gap-1 font-black text-xs sm:text-sm hover:bg-white/20"><Home size={18} /><span className="hidden sm:inline">Portada</span></button>
+                            <button onClick={() => { sfx('swoosh'); goHome(); }} className="h-10 px-2.5 rounded-xl bg-white/10 border-2 border-white/30 text-white flex items-center gap-1 font-black text-xs sm:text-sm hover:bg-white/20"><Home size={18} /><span className="lab-home-label">Portada</span></button>
                             <div className="min-w-0">
-                                <div className="font-black text-sm sm:text-base leading-tight truncate">
+                                <div className="lab-head-title font-black text-sm sm:text-base leading-tight truncate">
                                     <span className="text-[#ffe600]">TuProfe20 Lab</span> <span className="text-white/60">·</span> <span className="neon-text">Geometría 3D · Aula 3</span>
                                 </div>
                             </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="draw-controls">
                             {wb.toolbar}
-                            <button onClick={toggleMute} aria-label={muted ? 'Activar sonido' : 'Silenciar'} className="w-10 h-10 rounded-xl bg-white/10 border-2 border-white/30 text-white flex items-center justify-center hover:bg-white/20">
+                            <button onClick={toggleMute} aria-label={muted ? 'Activar sonido' : 'Silenciar'} className="w-10 h-10 shrink-0 rounded-xl bg-white/10 border-2 border-white/30 text-white flex items-center justify-center hover:bg-white/20">
                                 {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
                             </button>
                         </div>
